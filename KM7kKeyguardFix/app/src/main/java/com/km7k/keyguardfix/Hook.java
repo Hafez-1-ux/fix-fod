@@ -120,7 +120,7 @@ public class Hook implements IXposedHookLoadPackage {
                 XposedHelpers.callMethod(req, "writeInterfaceToken", GOODIX_IFACE);
                 XposedHelpers.callMethod(req, "writeInt32", cmdId);
                 XposedHelpers.callMethod(req, "writeInt8Vector", new ArrayList<Byte>());
-                XposedHelpers.callMethod(binder, "transact", 1, req, reply, 0);
+                XposedHelpers.callMethod(binder, "transact", 2, req, reply, 0);
                 XposedHelpers.callMethod(reply, "verifySuccess");
                 int ret = (Integer) XposedHelpers.callMethod(reply, "readInt32");
                 Log.i(TAG, "Goodix sendCommand(" + cmdId + ") -> ret=" + ret);
