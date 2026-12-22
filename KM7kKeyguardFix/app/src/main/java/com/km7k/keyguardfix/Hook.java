@@ -1,5 +1,7 @@
 package com.km7k.keyguardfix;
 
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -26,7 +28,10 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static final Object HBM_LOCK = new Object();
     private static boolean hbmActive = false;
+    private static long lastStartMs = 0L;
     private static String savedBrightness = "1024";
+    private static Handler mainHandler = null;
+    private static Runnable autoRestoreTask = null;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -70,6 +75,30 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
+    private void ensureHandler() {
+        if (mainHandler == null) {
+            Looper looper = Looper.getMainLooper();
+            if (looper != null) {
+                mainHandler = new Handler(looper);
+            }
+        }
+    }
+
+    private void restoreHbm(ClassLoader cl) {
+        synchronized (HBM_LOCK) {
+            if (mainHandler != null && autoRestoreTask != null) {
+                mainHandler.removeCallbacks(autoRestoreTask);
+                autoRestoreTask = null;
+            }
+            sendTranCmd(cl, 11, 0);
+            sendTranCmd(cl, 10, 0);
+            if (hbmActive) {
+                writeFile(BRIGHTNESS_PATH, savedBrightness);
+                hbmActive = false;
+            }
+        }
+    }
+
     private void hookHidlSessionTran(final ClassLoader cl) {
         String[] candidates = new String[] {
                 "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlSessionAdapter",
@@ -89,16 +118,35 @@ public class Hook implements IXposedHookLoadPackage {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 synchronized (HBM_LOCK) {
+                    long now = System.currentTimeMillis();
+                    if (hbmActive && (now - lastStartMs) < 300L) {
+                        return;
+                    }
+                    lastStartMs = now;
                     if (!hbmActive) {
                         String cur = readFile(BRIGHTNESS_PATH);
                         if (cur != null && !cur.isEmpty() && !HBM_BRIGHTNESS.equals(cur)) {
                             savedBrightness = cur;
                         }
-                        writeFile(BRIGHTNESS_PATH, HBM_BRIGHTNESS);
-                        hbmActive = true;
-                        try { Thread.sleep(80); } catch (InterruptedException ignored) {}
-                        sendTranCmd(cl, 10, 1);
-                        sendTranCmd(cl, 11, 1);
+                    }
+                    writeFile(BRIGHTNESS_PATH, HBM_BRIGHTNESS);
+                    hbmActive = true;
+                    try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+                    sendTranCmd(cl, 10, 1);
+                    sendTranCmd(cl, 11, 1);
+
+                    ensureHandler();
+                    if (mainHandler != null) {
+                        if (autoRestoreTask != null) {
+                            mainHandler.removeCallbacks(autoRestoreTask);
+                        }
+                        autoRestoreTask = new Runnable() {
+                            @Override
+                            public void run() {
+                                restoreHbm(cl);
+                            }
+                        };
+                        mainHandler.postDelayed(autoRestoreTask, 1500L);
                     }
                 }
             }
@@ -107,14 +155,7 @@ public class Hook implements IXposedHookLoadPackage {
         XC_MethodHook stopHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                synchronized (HBM_LOCK) {
-                    sendTranCmd(cl, 11, 0);
-                    sendTranCmd(cl, 10, 0);
-                    if (hbmActive) {
-                        writeFile(BRIGHTNESS_PATH, savedBrightness);
-                        hbmActive = false;
-                    }
-                }
+                restoreHbm(cl);
             }
         };
 
@@ -123,6 +164,7 @@ public class Hook implements IXposedHookLoadPackage {
         try { XposedBridge.hookAllMethods(adapterCls, "onUiReady", startHook); } catch (Throwable ignored) {}
         try { XposedBridge.hookAllMethods(adapterCls, "onPointerUp", stopHook); } catch (Throwable ignored) {}
         try { XposedBridge.hookAllMethods(adapterCls, "onPointerUpWithContext", stopHook); } catch (Throwable ignored) {}
+        try { XposedBridge.hookAllMethods(adapterCls, "close", stopHook); } catch (Throwable ignored) {}
     }
 
     private String readFile(String path) {
