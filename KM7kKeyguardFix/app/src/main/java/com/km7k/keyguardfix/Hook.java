@@ -1,6 +1,9 @@
 package com.km7k.keyguardfix;
 
 import android.util.Log;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -13,11 +16,17 @@ public class Hook implements IXposedHookLoadPackage {
     private static final String TAG = "KM7kKeyguardFix";
     private static final String TRAN_FP_IFACE =
             "vendor.mediatek.hardware.biometrics.fingerprint@2.1::ITranBiometricsFingerprint";
+    private static final String BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness";
+    private static final String HBM_BRIGHTNESS = "5119";
     private static final int TRAN_SEND_COMMAND = 11;
     private static final int UDFPS_X = 541;
     private static final int UDFPS_Y = 2179;
     private static final int UDFPS_R = 85;
     private static final int TYPE_UDFPS_OPTICAL = 3;
+
+    private static final Object HBM_LOCK = new Object();
+    private static boolean hbmActive = false;
+    private static String savedBrightness = "1024";
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -76,32 +85,65 @@ public class Hook implements IXposedHookLoadPackage {
             return;
         }
 
-        XC_MethodHook downHook = new XC_MethodHook() {
+        XC_MethodHook startHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                sendTranCmd(cl, 10, 1);
-            }
-        };
-        XC_MethodHook uiReadyHook = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                sendTranCmd(cl, 10, 1);
-                sendTranCmd(cl, 11, 1);
-            }
-        };
-        XC_MethodHook upHook = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                sendTranCmd(cl, 11, 0);
-                sendTranCmd(cl, 10, 0);
+                synchronized (HBM_LOCK) {
+                    if (!hbmActive) {
+                        String cur = readFile(BRIGHTNESS_PATH);
+                        if (cur != null && !cur.isEmpty() && !HBM_BRIGHTNESS.equals(cur)) {
+                            savedBrightness = cur;
+                        }
+                        writeFile(BRIGHTNESS_PATH, HBM_BRIGHTNESS);
+                        hbmActive = true;
+                        try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+                        sendTranCmd(cl, 10, 1);
+                        sendTranCmd(cl, 11, 1);
+                    }
+                }
             }
         };
 
-        try { XposedBridge.hookAllMethods(adapterCls, "onPointerDown", downHook); } catch (Throwable ignored) {}
-        try { XposedBridge.hookAllMethods(adapterCls, "onPointerDownWithContext", downHook); } catch (Throwable ignored) {}
-        try { XposedBridge.hookAllMethods(adapterCls, "onUiReady", uiReadyHook); } catch (Throwable ignored) {}
-        try { XposedBridge.hookAllMethods(adapterCls, "onPointerUp", upHook); } catch (Throwable ignored) {}
-        try { XposedBridge.hookAllMethods(adapterCls, "onPointerUpWithContext", upHook); } catch (Throwable ignored) {}
+        XC_MethodHook stopHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                synchronized (HBM_LOCK) {
+                    sendTranCmd(cl, 11, 0);
+                    sendTranCmd(cl, 10, 0);
+                    if (hbmActive) {
+                        writeFile(BRIGHTNESS_PATH, savedBrightness);
+                        hbmActive = false;
+                    }
+                }
+            }
+        };
+
+        try { XposedBridge.hookAllMethods(adapterCls, "onPointerDown", startHook); } catch (Throwable ignored) {}
+        try { XposedBridge.hookAllMethods(adapterCls, "onPointerDownWithContext", startHook); } catch (Throwable ignored) {}
+        try { XposedBridge.hookAllMethods(adapterCls, "onUiReady", startHook); } catch (Throwable ignored) {}
+        try { XposedBridge.hookAllMethods(adapterCls, "onPointerUp", stopHook); } catch (Throwable ignored) {}
+        try { XposedBridge.hookAllMethods(adapterCls, "onPointerUpWithContext", stopHook); } catch (Throwable ignored) {}
+    }
+
+    private String readFile(String path) {
+        try (FileInputStream fis = new FileInputStream(path)) {
+            byte[] buf = new byte[64];
+            int n = fis.read(buf);
+            if (n > 0) return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+        } catch (Throwable t) {
+            Log.e(TAG, "readFile failed: " + t);
+        }
+        return null;
+    }
+
+    private void writeFile(String path, String val) {
+        try (FileOutputStream fos = new FileOutputStream(path)) {
+            fos.write(val.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            Log.e(TAG, "Wrote brightness=" + val);
+        } catch (Throwable t) {
+            Log.e(TAG, "writeFile(" + val + ") failed: " + t);
+        }
     }
 
     private void sendTranCmd(ClassLoader cl, int cmd, int extras) {
