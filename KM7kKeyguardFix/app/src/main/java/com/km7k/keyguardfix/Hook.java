@@ -4,7 +4,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import java.io.BufferedReader;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -21,14 +23,16 @@ public class Hook implements IXposedHookLoadPackage {
     private static final String TAG = "KM7kKeyguardFix";
     private static final String TRAN_FP_IFACE =
             "vendor.mediatek.hardware.biometrics.fingerprint@2.1::ITranBiometricsFingerprint";
-    private static final String HBM_PATH = "/sys/kernel/tran_display/lcm_hbm_state";
+    private static final String BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness";
+    private static final String HBM_BRIGHTNESS = "5119";
     private static final int TRAN_TX_SEND_COMMAND = 11;
 
-    private static final Object HBM_LOCK = new Object();
-    private static boolean hbmActive = false;
+    private static final Object LOCK = new Object();
+    private static boolean active = false;
     private static long lastDownMs = 0L;
+    private static int savedBrightness = -1;
     private static Handler mainHandler;
-    private static final Runnable AUTO_RESTORE_TASK = () -> exitFodHbm("timeout");
+    private static final Runnable AUTO_RESTORE_TASK = () -> exitFod("timeout");
 
     private static Object cachedTranBinder = null;
 
@@ -99,7 +103,7 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed to hook FingerprintSensorPropertiesInternal: " + t);
         }
 
-        // 2) Hook HidlToAidlSessionAdapter to drive hardware HBM + TranFP sendCommand
+        // 2) Hook HidlToAidlSessionAdapter (safe backlight boost + TranFP sendCommand)
         try {
             Class<?> adapterClass = XposedHelpers.findClass(
                     "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlSessionAdapter", cl);
@@ -107,14 +111,14 @@ public class Hook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(adapterClass, "onPointerDown", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    enterFodHbm("onPointerDown");
+                    enterFod("onPointerDown");
                 }
             });
 
             XposedBridge.hookAllMethods(adapterClass, "onUiReady", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    enterFodHbm("onUiReady");
+                    enterFod("onUiReady");
                     param.setResult(null);
                 }
             });
@@ -122,18 +126,18 @@ public class Hook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(adapterClass, "onPointerUp", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    exitFodHbm("onPointerUp");
+                    exitFod("onPointerUp");
                 }
             });
 
             XposedBridge.hookAllMethods(adapterClass, "close", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    exitFodHbm("close");
+                    exitFod("close");
                 }
             });
 
-            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (Hardware HBM + TranFP)");
+            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (Safe Backlight + TranFP)");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to hook HidlToAidlSessionAdapter: " + t);
         }
@@ -146,55 +150,66 @@ public class Hook implements IXposedHookLoadPackage {
         return mainHandler;
     }
 
-    private static void enterFodHbm(String src) {
-        boolean shouldTrigger;
-        synchronized (HBM_LOCK) {
+    private static void enterFod(String src) {
+        synchronized (LOCK) {
             long now = System.currentTimeMillis();
             getHandler().removeCallbacks(AUTO_RESTORE_TASK);
-            getHandler().postDelayed(AUTO_RESTORE_TASK, 1500L);
+            getHandler().postDelayed(AUTO_RESTORE_TASK, 1200L);
 
-            if (hbmActive && (now - lastDownMs) < 250L) {
-                shouldTrigger = false;
-            } else {
-                hbmActive = true;
-                lastDownMs = now;
-                shouldTrigger = true;
+            if (active && (now - lastDownMs) < 250L) {
+                return;
             }
+            if (!active) {
+                int cur = readBrightness();
+                if (cur >= 300 && cur < 4500) {
+                    savedBrightness = cur;
+                }
+            }
+            active = true;
+            lastDownMs = now;
         }
 
-        if (!shouldTrigger) return;
-
-        Log.e(TAG, "enterFodHbm from " + src);
-        writeHbm(true);
-        try {
-            Thread.sleep(60);
-        } catch (InterruptedException ignored) {}
+        Log.e(TAG, "enterFod from " + src);
+        writeBrightness(HBM_BRIGHTNESS);
+        try { Thread.sleep(40); } catch (InterruptedException ignored) {}
+        writeBrightness(HBM_BRIGHTNESS);
+        try { Thread.sleep(40); } catch (InterruptedException ignored) {}
         sendTranFpCommand(10, 1);
         sendTranFpCommand(11, 1);
     }
 
-    private static void exitFodHbm(String src) {
-        synchronized (HBM_LOCK) {
+    private static void exitFod(String src) {
+        int restoreVal;
+        synchronized (LOCK) {
             getHandler().removeCallbacks(AUTO_RESTORE_TASK);
-            if (!hbmActive) return;
-            hbmActive = false;
+            if (!active) return;
+            active = false;
+            restoreVal = savedBrightness;
+            savedBrightness = -1;
         }
 
-        Log.e(TAG, "exitFodHbm from " + src);
+        Log.e(TAG, "exitFod from " + src);
         sendTranFpCommand(11, 0);
         sendTranFpCommand(10, 0);
-        writeHbm(false);
+        if (restoreVal >= 300) {
+            writeBrightness(String.valueOf(restoreVal));
+        }
     }
 
-    private static boolean writeHbm(boolean enable) {
-        try (FileOutputStream fos = new FileOutputStream(HBM_PATH)) {
-            fos.write((enable ? "1" : "0").getBytes());
+    private static int readBrightness() {
+        try (BufferedReader br = new BufferedReader(new FileReader(BRIGHTNESS_PATH))) {
+            String line = br.readLine();
+            if (line != null) return Integer.parseInt(line.trim());
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
+    private static void writeBrightness(String val) {
+        try (FileOutputStream fos = new FileOutputStream(BRIGHTNESS_PATH)) {
+            fos.write(val.getBytes());
             fos.flush();
-            Log.e(TAG, "lcm_hbm_state -> " + (enable ? "1" : "0") + " OK");
-            return true;
         } catch (Throwable t) {
-            Log.e(TAG, "lcm_hbm_state write failed: " + t);
-            return false;
+            Log.e(TAG, "brightness write failed: " + t);
         }
     }
 
