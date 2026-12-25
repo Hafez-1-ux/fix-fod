@@ -137,7 +137,6 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed hooking SurfaceControl.Transaction: " + t);
         }
 
-        // Also keep UdfpsControllerOverlay LayoutParams dimAmount at 0
         try {
             Class<?> overlayCls = XposedHelpers.findClassIfExists(
                     "com.android.systemui.biometrics.UdfpsControllerOverlay", cl);
@@ -209,11 +208,10 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    // 3. Fix KM7k Optical UDFPS + Auto 120Hz + Native Face Unlock HIDL 1.0
+    // 3. Fix KM7k Optical UDFPS + Auto 120Hz + Safe Native HIDL 1.0 Face Unlock
     private void hookFramework(ClassLoader cl) {
-        // 3a. Register KM7k's HIDL 1.0 Face HAL (android.hardware.biometrics.face@1.0)
-        hookBiometricConfig(cl, "com.android.server.biometrics.AuthService$Injector");
-        hookBiometricConfig(cl, "com.android.server.biometrics.BiometricService$Injector");
+        // 3a. Register KM7k HIDL 1.0 Face HAL safely via addHidlSensors
+        hookFaceHidl(cl);
 
         // 3b. Force Sensor 0 -> TYPE_UDFPS_OPTICAL (3) with exact KM7k coordinates
         try {
@@ -318,36 +316,77 @@ public class Hook implements IXposedHookLoadPackage {
                 "onAuthenticated", "hidlClientAuth", true);
     }
 
-    private void hookBiometricConfig(ClassLoader cl, String className) {
+    private void hookFaceHidl(ClassLoader cl) {
+        // 1) Add HIDL Face sensor config "1:8:4095" to AuthService
         try {
-            Class<?> cls = XposedHelpers.findClassIfExists(className, cl);
-            if (cls == null) return;
-            XposedBridge.hookAllMethods(cls, "getConfiguration", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        Object res = param.getResult();
-                        if (!(res instanceof String[])) return;
-                        String[] orig = (String[]) res;
-                        for (String s : orig) {
-                            if (s != null && s.contains(":8:")) {
-                                return; // Face sensor already configured
+            Class<?> injCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.biometrics.AuthService$Injector", cl);
+            if (injCls != null) {
+                XposedBridge.hookAllMethods(injCls, "getConfiguration", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object res = param.getResult();
+                            if (!(res instanceof String[])) return;
+                            String[] orig = (String[]) res;
+                            for (String s : orig) {
+                                if (s != null && s.contains(":8:")) return;
+                            }
+                            String[] updated = new String[orig.length + 1];
+                            System.arraycopy(orig, 0, updated, 0, orig.length);
+                            updated[orig.length] = "1:8:4095";
+                            param.setResult(updated);
+                            Log.e(TAG, "Injected Face HIDL config 1:8:4095");
+                        } catch (Throwable t) {
+                            Log.e(TAG, "Error injecting Face config: " + t);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Skip AuthService$Injector hook: " + t);
+        }
+
+        // 2) Force FaceProvider.initSensors to take addHidlSensors (HidlToAidlSensorAdapter) path
+        try {
+            Class<?> fpCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.biometrics.sensors.face.aidl.FaceProvider", cl);
+            if (fpCls != null) {
+                XposedBridge.hookAllMethods(fpCls, "initSensors", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        for (int i = 0; i < param.args.length; i++) {
+                            if (param.args[i] instanceof Boolean) {
+                                param.args[i] = Boolean.TRUE;
+                                Log.e(TAG, "Forced FaceProvider.initSensors HIDL path");
                             }
                         }
-                        String[] updated = new String[orig.length + 1];
-                        System.arraycopy(orig, 0, updated, 0, orig.length);
-                        updated[orig.length] = "1:8:4095";
-                        param.setResult(updated);
-                        Log.e(TAG, "Injected Face HAL config 1:8:4095 in " + className);
-                    } catch (Throwable t) {
-                        Log.e(TAG, "Error injecting Face config: " + t);
                     }
-                }
-            });
-            Log.e(TAG, "Hooked " + className + ".getConfiguration");
+                });
+            }
         } catch (Throwable t) {
-            Log.e(TAG, "Skip hook " + className + ": " + t);
+            Log.e(TAG, "Skip FaceProvider.initSensors hook: " + t);
         }
+
+        // 3) Anti-crash safety net: never allow FaceStartUserClient NPE to crash system_server
+        try {
+            Class<?> fsuCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.biometrics.sensors.face.aidl.FaceStartUserClient", cl);
+            if (fsuCls != null) {
+                XposedBridge.hookAllMethods(fsuCls, "startHalOperation", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object hal = XposedHelpers.callMethod(param.thisObject, "getFreshDaemon");
+                            if (hal == null) {
+                                Log.e(TAG, "Blocked FaceStartUserClient NPE (hal is null)");
+                                param.setResult(null);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void hookExitMethod(ClassLoader cl, String className, String methodName,
