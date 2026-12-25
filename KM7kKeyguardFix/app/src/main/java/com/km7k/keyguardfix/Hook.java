@@ -5,11 +5,14 @@ import android.os.Looper;
 import android.util.Log;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -23,18 +26,20 @@ public class Hook implements IXposedHookLoadPackage {
     private static final String TAG = "KM7kKeyguardFix";
     private static final String TRAN_FP_IFACE =
             "vendor.mediatek.hardware.biometrics.fingerprint@2.1::ITranBiometricsFingerprint";
-    private static final String BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness";
-    private static final String HBM_BRIGHTNESS = "5119";
+    private static final String HBM_PATH = "/sys/kernel/tran_display/lcm_hbm_state";
     private static final int TRAN_TX_SEND_COMMAND = 11;
+    private static final short EV_SYN = 0;
+    private static final short EV_KEY = 1;
+    private static final short KEY_FOD_KM7K = 338; // 0x152 from gf_fingerprint.default.so
 
     private static final Object LOCK = new Object();
     private static boolean active = false;
     private static long lastDownMs = 0L;
-    private static int savedBrightness = -1;
     private static Handler mainHandler;
     private static final Runnable AUTO_RESTORE_TASK = () -> exitFod("timeout");
 
     private static Object cachedTranBinder = null;
+    private static String cachedTouchDev = null;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -103,7 +108,7 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed to hook FingerprintSensorPropertiesInternal: " + t);
         }
 
-        // 2) Hook HidlToAidlSessionAdapter (safe backlight boost + TranFP sendCommand)
+        // 2) Hook HidlToAidlSessionAdapter (HBM + EV_KEY 338 + TranFP, no backlight override)
         try {
             Class<?> adapterClass = XposedHelpers.findClass(
                     "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlSessionAdapter", cl);
@@ -137,7 +142,7 @@ public class Hook implements IXposedHookLoadPackage {
                 }
             });
 
-            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (Safe Backlight + TranFP)");
+            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (HBM + KEY338 + TranFP)");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to hook HidlToAidlSessionAdapter: " + t);
         }
@@ -154,62 +159,85 @@ public class Hook implements IXposedHookLoadPackage {
         synchronized (LOCK) {
             long now = System.currentTimeMillis();
             getHandler().removeCallbacks(AUTO_RESTORE_TASK);
-            getHandler().postDelayed(AUTO_RESTORE_TASK, 1200L);
+            getHandler().postDelayed(AUTO_RESTORE_TASK, 1500L);
 
             if (active && (now - lastDownMs) < 250L) {
                 return;
-            }
-            if (!active) {
-                int cur = readBrightness();
-                if (cur >= 300 && cur < 4500) {
-                    savedBrightness = cur;
-                }
             }
             active = true;
             lastDownMs = now;
         }
 
         Log.e(TAG, "enterFod from " + src);
-        writeBrightness(HBM_BRIGHTNESS);
-        try { Thread.sleep(40); } catch (InterruptedException ignored) {}
-        writeBrightness(HBM_BRIGHTNESS);
-        try { Thread.sleep(40); } catch (InterruptedException ignored) {}
+        writeHbm(true);
+        try { Thread.sleep(50); } catch (InterruptedException ignored) {}
+        injectFodKey(1);
         sendTranFpCommand(10, 1);
         sendTranFpCommand(11, 1);
     }
 
     private static void exitFod(String src) {
-        int restoreVal;
         synchronized (LOCK) {
             getHandler().removeCallbacks(AUTO_RESTORE_TASK);
             if (!active) return;
             active = false;
-            restoreVal = savedBrightness;
-            savedBrightness = -1;
         }
 
         Log.e(TAG, "exitFod from " + src);
+        injectFodKey(0);
         sendTranFpCommand(11, 0);
         sendTranFpCommand(10, 0);
-        if (restoreVal >= 300) {
-            writeBrightness(String.valueOf(restoreVal));
+        writeHbm(false);
+    }
+
+    private static void writeHbm(boolean enable) {
+        try (FileOutputStream fos = new FileOutputStream(HBM_PATH)) {
+            fos.write((enable ? "1" : "0").getBytes());
+            fos.flush();
+            Log.e(TAG, "lcm_hbm_state -> " + (enable ? "1" : "0") + " OK");
+        } catch (Throwable t) {
+            Log.e(TAG, "lcm_hbm_state write failed: " + t);
         }
     }
 
-    private static int readBrightness() {
-        try (BufferedReader br = new BufferedReader(new FileReader(BRIGHTNESS_PATH))) {
-            String line = br.readLine();
-            if (line != null) return Integer.parseInt(line.trim());
-        } catch (Throwable ignored) {}
-        return -1;
+    private static String findTouchDev() {
+        if (cachedTouchDev != null) return cachedTouchDev;
+        for (int i = 0; i < 16; i++) {
+            File nameFile = new File("/sys/class/input/event" + i + "/device/name");
+            if (!nameFile.exists()) continue;
+            try (BufferedReader br = new BufferedReader(new FileReader(nameFile))) {
+                String name = br.readLine();
+                if ("mtk-tpd".equals(name != null ? name.trim() : "")) {
+                    cachedTouchDev = "/dev/input/event" + i;
+                    Log.e(TAG, "Found touch device: " + cachedTouchDev);
+                    return cachedTouchDev;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return "/dev/input/event4";
     }
 
-    private static void writeBrightness(String val) {
-        try (FileOutputStream fos = new FileOutputStream(BRIGHTNESS_PATH)) {
-            fos.write(val.getBytes());
+    private static void injectFodKey(int value) {
+        String dev = findTouchDev();
+        try (FileOutputStream fos = new FileOutputStream(dev)) {
+            ByteBuffer buf = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
+            // Event 1: EV_KEY, code 338 (0x152), value (1=down, 0=up)
+            buf.putLong(0L);
+            buf.putLong(0L);
+            buf.putShort(EV_KEY);
+            buf.putShort(KEY_FOD_KM7K);
+            buf.putInt(value);
+            // Event 2: EV_SYN, SYN_REPORT
+            buf.putLong(0L);
+            buf.putLong(0L);
+            buf.putShort(EV_SYN);
+            buf.putShort((short) 0);
+            buf.putInt(0);
+            fos.write(buf.array());
             fos.flush();
+            Log.e(TAG, "injectFodKey(338, " + value + ") -> OK");
         } catch (Throwable t) {
-            Log.e(TAG, "brightness write failed: " + t);
+            Log.e(TAG, "injectFodKey failed: " + t);
         }
     }
 
