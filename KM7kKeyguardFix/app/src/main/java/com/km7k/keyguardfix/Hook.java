@@ -1,9 +1,11 @@
 package com.km7k.keyguardfix;
 
+import android.content.Context;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.WindowManager;
 
@@ -95,7 +97,7 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    // 1. Fix NothingOS 3.0 Keyguard PIN/Password crash + remove UDFPS dim scrim
+    // 1. Fix NothingOS 3.0 Keyguard PIN/Password crash + block NTFingerprintDimLayer
     private void hookSystemUi(ClassLoader cl) {
         try {
             Class<?> pinCtrl = XposedHelpers.findClass(
@@ -107,7 +109,35 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed hooking KeyguardPinViewController: " + t);
         }
 
-        // Prevent UDFPS overlay from applying a dark dimAmount at low brightness
+        // Block NothingOS NTFingerprintDimLayer so screen brightness never dims during FOD
+        try {
+            Class<?> txClass = XposedHelpers.findClass(
+                    "android.view.SurfaceControl$Transaction", cl);
+
+            XposedBridge.hookAllMethods(txClass, "show", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args.length > 0 && isNtFpDimLayer(param.args[0])) {
+                        param.setResult(param.thisObject);
+                    }
+                }
+            });
+
+            XposedBridge.hookAllMethods(txClass, "setAlpha", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args.length >= 2 && isNtFpDimLayer(param.args[0])) {
+                        param.args[1] = 0f;
+                    }
+                }
+            });
+
+            Log.e(TAG, "Hooked SurfaceControl.Transaction to block NTFingerprintDimLayer");
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed hooking SurfaceControl.Transaction: " + t);
+        }
+
+        // Also keep UdfpsControllerOverlay LayoutParams dimAmount at 0
         try {
             Class<?> overlayCls = XposedHelpers.findClassIfExists(
                     "com.android.systemui.biometrics.UdfpsControllerOverlay", cl);
@@ -127,10 +157,17 @@ public class Hook implements IXposedHookLoadPackage {
                         } catch (Throwable ignored) {}
                     }
                 });
-                Log.e(TAG, "Hooked UdfpsControllerOverlay dimAmount");
             }
-        } catch (Throwable t) {
-            Log.e(TAG, "Skip UdfpsControllerOverlay hook: " + t);
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean isNtFpDimLayer(Object sc) {
+        if (sc == null) return false;
+        try {
+            Object name = XposedHelpers.getObjectField(sc, "mName");
+            return name != null && name.toString().contains("NTFingerprintDimLayer");
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -154,6 +191,18 @@ public class Hook implements IXposedHookLoadPackage {
                     XC_MethodReplacement.returnConstant(true));
             XposedBridge.hookAllMethods(adcClass, "screenOffUdfpsEnabled",
                     XC_MethodReplacement.returnConstant(true));
+            XposedBridge.hookAllMethods(adcClass, "alwaysOnEnabled", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Context ctx = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext");
+                        int val = Settings.Secure.getInt(ctx.getContentResolver(), "doze_always_on", 1);
+                        param.setResult(val != 0);
+                    } catch (Throwable ignored) {
+                        param.setResult(true);
+                    }
+                }
+            });
             Log.e(TAG, "Hooked AmbientDisplayConfiguration (AOD + ScreenOffUdfps)");
         } catch (Throwable t) {
             Log.e(TAG, "Failed hooking AmbientDisplayConfiguration: " + t);
@@ -347,7 +396,6 @@ public class Hook implements IXposedHookLoadPackage {
             h.removeCallbacks(sDelayedHbmOffRunnable);
 
             if (delayHbmOff) {
-                // Let SystemUI dismiss lockscreen before dropping HBM to prevent dark blink
                 h.postDelayed(sDelayedHbmOffRunnable, UNLOCK_HBM_OFF_DELAY_MS);
             } else {
                 writeSysfs(HBM_NODE, "0");
