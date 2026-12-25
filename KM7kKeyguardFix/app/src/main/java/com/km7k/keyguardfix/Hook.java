@@ -2,7 +2,6 @@ package com.km7k.keyguardfix;
 
 import android.os.Handler;
 import android.os.HandlerThread;
-import android.os.IBinder;
 import android.util.Log;
 
 import java.io.FileOutputStream;
@@ -37,7 +36,7 @@ public class Hook implements IXposedHookLoadPackage {
     private static final String HBM_NODE = "/sys/kernel/tran_display/lcm_hbm_state";
     private static final String TOUCH_DEV = "/dev/input/event4"; // mtk-tpd
     private static final int FOD_KEY_CODE = 195; // 0xc3 in libgf_hal.so
-    private static final long FOD_TIMEOUT_MS = 1500L;
+    private static final long FOD_TIMEOUT_MS = 1200L;
 
     private static final Object FOD_LOCK = new Object();
     private static volatile boolean sFodActive = false;
@@ -156,6 +155,41 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Hooked HidlToAidlSessionAdapter (onUiReady, onPointerUp, cancel)");
         } catch (Throwable t) {
             Log.e(TAG, "Failed hooking HidlToAidlSessionAdapter: " + t);
+        }
+
+        // 2c. Instant HBM off when authentication succeeds or stops (no 1.5s lingering circle)
+        hookExitMethod(cl,
+                "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlCallbackConverter",
+                "onAuthenticated", "hidlAuth");
+        hookExitMethod(cl,
+                "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlCallbackConverter",
+                "onError", "hidlError");
+        hookExitMethod(cl,
+                "com.android.server.biometrics.sensors.fingerprint.aidl.FingerprintAuthenticationClient",
+                "onAuthenticated", "aidlAuth");
+        hookExitMethod(cl,
+                "com.android.server.biometrics.sensors.fingerprint.aidl.FingerprintAuthenticationClient",
+                "stopHalOperation", "aidlStop");
+        hookExitMethod(cl,
+                "com.android.server.biometrics.sensors.fingerprint.hidl.FingerprintAuthenticationClient",
+                "onAuthenticated", "hidlClientAuth");
+    }
+
+    private void hookExitMethod(ClassLoader cl, String className, String methodName, String reason) {
+        try {
+            Class<?> cls = XposedHelpers.findClassIfExists(className, cl);
+            if (cls == null) return;
+            XposedBridge.hookAllMethods(cls, methodName, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (sFodActive) {
+                        exitFod(reason);
+                    }
+                }
+            });
+            Log.e(TAG, "Hooked " + className + "." + methodName);
+        } catch (Throwable t) {
+            Log.e(TAG, "Skip hook " + className + "." + methodName + ": " + t);
         }
     }
 
