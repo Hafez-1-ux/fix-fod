@@ -1,79 +1,90 @@
 package com.km7k.keyguardfix;
 
 import android.os.Handler;
-import android.os.Looper;
+import android.os.HandlerThread;
+import android.os.IBinder;
 import android.util.Log;
 
-import java.io.BufferedReader;
-import java.io.File;
 import java.io.FileOutputStream;
-import java.io.FileReader;
 import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.ArrayList;
 import java.util.List;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class Hook implements IXposedHookLoadPackage {
     private static final String TAG = "KM7kKeyguardFix";
+
+    // KM7k Goodix Optical UDFPS constants (verified from libgf_hal.so)
+    private static final int FOD_X = 541;
+    private static final int FOD_Y = 2179;
+    private static final int FOD_R = 85;
+    private static final int TYPE_UDFPS_OPTICAL = 3;
+
     private static final String TRAN_FP_IFACE =
             "vendor.mediatek.hardware.biometrics.fingerprint@2.1::ITranBiometricsFingerprint";
-    private static final String HBM_PATH = "/sys/kernel/tran_display/lcm_hbm_state";
-    private static final int TRAN_TX_SEND_COMMAND = 11;
-    private static final short EV_SYN = 0;
-    private static final short EV_KEY = 1;
-    private static final short KEY_FOD_KM7K = 338; // 0x152 from gf_fingerprint.default.so
+    private static final int TRAN_FP_TX_SEND_COMMAND = 11;
+    private static final int CMD_UPDATE_UI_READY_STATUS = 10;
+    private static final int CMD_UPDATE_UI_READY = 11;
 
-    private static final Object LOCK = new Object();
-    private static boolean active = false;
-    private static long lastDownMs = 0L;
-    private static Handler mainHandler;
-    private static final Runnable AUTO_RESTORE_TASK = () -> exitFod("timeout");
+    private static final String HBM_NODE = "/sys/kernel/tran_display/lcm_hbm_state";
+    private static final String TOUCH_DEV = "/dev/input/event4"; // mtk-tpd
+    private static final int FOD_KEY_CODE = 195; // 0xc3 in libgf_hal.so
+    private static final long FOD_TIMEOUT_MS = 1500L;
 
-    private static Object cachedTranBinder = null;
-    private static String cachedTouchDev = null;
+    private static final Object FOD_LOCK = new Object();
+    private static volatile boolean sFodActive = false;
+    private static Handler sTimeoutHandler;
+    private static final Runnable sTimeoutRunnable = () -> exitFod("timeout");
+
+    private static Handler getTimeoutHandler() {
+        if (sTimeoutHandler == null) {
+            synchronized (FOD_LOCK) {
+                if (sTimeoutHandler == null) {
+                    HandlerThread ht = new HandlerThread("KM7kFodTimeout");
+                    ht.start();
+                    sTimeoutHandler = new Handler(ht.getLooper());
+                }
+            }
+        }
+        return sTimeoutHandler;
+    }
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("com.android.systemui".equals(lpparam.packageName)) {
             hookSystemUi(lpparam.classLoader);
         } else if ("android".equals(lpparam.packageName)) {
-            hookSystemServer(lpparam.classLoader);
+            hookFramework(lpparam.classLoader);
         }
     }
 
+    // 1. Fix NothingOS 3.0 Keyguard PIN/Password crash
     private void hookSystemUi(ClassLoader cl) {
         try {
             Class<?> pinCtrl = XposedHelpers.findClass(
                     "com.android.keyguard.KeyguardPinViewController", cl);
-            XposedBridge.hookAllMethods(pinCtrl, "updateEmergencyButtonPos", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    param.setResult(null);
-                }
-            });
+            XposedBridge.hookAllMethods(
+                    pinCtrl, "updateEmergencyButtonPos", XC_MethodReplacement.DO_NOTHING);
             Log.e(TAG, "Hooked KeyguardPinViewController.updateEmergencyButtonPos");
         } catch (Throwable t) {
-            Log.e(TAG, "SystemUI hook error: " + t);
+            Log.e(TAG, "Failed hooking KeyguardPinViewController: " + t);
         }
     }
 
-    private void hookSystemServer(ClassLoader cl) {
-        // 1) Force Sensor 0 to TYPE_UDFPS_OPTICAL with KM7k coordinates (541, 2179, R=85)
+    // 2. Fix KM7k Optical UDFPS sensor properties + Goodix HAL FOD lifecycle
+    private void hookFramework(ClassLoader cl) {
+        // 2a. Force Sensor 0 -> TYPE_UDFPS_OPTICAL (3) with exact KM7k coordinates
         try {
             Class<?> propsClass = XposedHelpers.findClass(
                     "android.hardware.fingerprint.FingerprintSensorPropertiesInternal", cl);
-            Class<?> locClass = XposedHelpers.findClass(
-                    "android.hardware.biometrics.SensorLocationInternal", cl);
-
             XposedBridge.hookAllConstructors(propsClass, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -82,49 +93,47 @@ public class Hook implements IXposedHookLoadPackage {
                         int sensorId = XposedHelpers.getIntField(self, "sensorId");
                         if (sensorId != 0) return;
 
-                        XposedHelpers.setIntField(self, "sensorType", 3); // TYPE_UDFPS_OPTICAL
+                        XposedHelpers.setIntField(self, "sensorType", TYPE_UDFPS_OPTICAL);
+                        XposedHelpers.setBooleanField(self, "halControlsIllumination", false);
+
+                        List<?> locs = null;
                         try {
-                            XposedHelpers.setBooleanField(self, "halControlsIllumination", false);
-                        } catch (Throwable ignored) {}
-
-                        Constructor<?> locCtor = locClass.getDeclaredConstructor(
-                                String.class, int.class, int.class, int.class);
-                        locCtor.setAccessible(true);
-                        Object loc = locCtor.newInstance("", 541, 2179, 85);
-
-                        List<Object> locs = new ArrayList<>();
-                        locs.add(loc);
-
-                        Field locField = XposedHelpers.findField(propsClass, "mSensorLocations");
-                        locField.setAccessible(true);
-                        locField.set(self, locs);
-                        Log.e(TAG, "Forced Sensor 0 -> UDFPS_OPTICAL (541, 2179, 85)");
+                            locs = (List<?>) XposedHelpers.getObjectField(self, "mSensorLocations");
+                        } catch (Throwable ignored) {
+                            try {
+                                locs = (List<?>) XposedHelpers.getObjectField(self, "sensorLocations");
+                            } catch (Throwable ignored2) {}
+                        }
+                        if (locs != null) {
+                            for (Object loc : locs) {
+                                if (loc != null) {
+                                    XposedHelpers.setIntField(loc, "sensorLocationX", FOD_X);
+                                    XposedHelpers.setIntField(loc, "sensorLocationY", FOD_Y);
+                                    XposedHelpers.setIntField(loc, "sensorRadius", FOD_R);
+                                }
+                            }
+                        }
+                        Log.e(TAG, "Patched FingerprintSensorPropertiesInternal sensorId=0 -> OPTICAL ("
+                                + FOD_X + "," + FOD_Y + ",r=" + FOD_R + ")");
                     } catch (Throwable t) {
-                        Log.e(TAG, "FingerprintSensorPropertiesInternal hook err: " + t);
+                        Log.e(TAG, "Error patching FingerprintSensorPropertiesInternal: " + t);
                     }
                 }
             });
         } catch (Throwable t) {
-            Log.e(TAG, "Failed to hook FingerprintSensorPropertiesInternal: " + t);
+            Log.e(TAG, "Failed hooking FingerprintSensorPropertiesInternal: " + t);
         }
 
-        // 2) Hook HidlToAidlSessionAdapter (arm HAL FIRST, then HBM -> FULL_HBM_SET)
+        // 2b. Hook HidlToAidlSessionAdapter for enterFod / exitFod
         try {
             Class<?> adapterClass = XposedHelpers.findClass(
-                    "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlSessionAdapter", cl);
-
-            XposedBridge.hookAllMethods(adapterClass, "onPointerDown", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    enterFod("onPointerDown");
-                }
-            });
+                    "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlSessionAdapter",
+                    cl);
 
             XposedBridge.hookAllMethods(adapterClass, "onUiReady", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     enterFod("onUiReady");
-                    param.setResult(null);
                 }
             });
 
@@ -135,158 +144,145 @@ public class Hook implements IXposedHookLoadPackage {
                 }
             });
 
-            XposedBridge.hookAllMethods(adapterClass, "close", new XC_MethodHook() {
+            XposedBridge.hookAllMethods(adapterClass, "cancel", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    exitFod("close");
+                    if (sFodActive) {
+                        exitFod("cancel");
+                    }
                 }
             });
 
-            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (Ordered: Cmd10 -> Key338 -> HBM -> Cmd11)");
+            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (onUiReady, onPointerUp, cancel)");
         } catch (Throwable t) {
-            Log.e(TAG, "Failed to hook HidlToAidlSessionAdapter: " + t);
+            Log.e(TAG, "Failed hooking HidlToAidlSessionAdapter: " + t);
         }
     }
 
-    private static Handler getHandler() {
-        if (mainHandler == null) {
-            mainHandler = new Handler(Looper.getMainLooper());
-        }
-        return mainHandler;
-    }
-
-    private static void enterFod(String src) {
-        synchronized (LOCK) {
-            long now = System.currentTimeMillis();
-            getHandler().removeCallbacks(AUTO_RESTORE_TASK);
-            getHandler().postDelayed(AUTO_RESTORE_TASK, 1500L);
-
-            if (active && (now - lastDownMs) < 250L) {
+    private static void enterFod(String source) {
+        synchronized (FOD_LOCK) {
+            if (sFodActive) {
                 return;
             }
-            active = true;
-            lastDownMs = now;
-        }
+            sFodActive = true;
+            Log.e(TAG, "enterFod from " + source);
 
-        Log.e(TAG, "enterFod from " + src);
-        // 1) Arm mUiReadyStatus ([0xd24]=1) and finger-down BEFORE HBM emits FULL_HBM_SET
-        sendTranFpCommand(10, 1);
-        injectFodKey(1);
-        // 2) Trigger Hardware HBM (emits FULL_HBM_SET while [0xd24] is already 1)
-        writeHbm(true);
-        try { Thread.sleep(50); } catch (InterruptedException ignored) {}
-        // 3) Notify UI ready
-        sendTranFpCommand(11, 1);
-    }
+            Handler h = getTimeoutHandler();
+            h.removeCallbacks(sTimeoutRunnable);
+            h.postDelayed(sTimeoutRunnable, FOD_TIMEOUT_MS);
 
-    private static void exitFod(String src) {
-        synchronized (LOCK) {
-            getHandler().removeCallbacks(AUTO_RESTORE_TASK);
-            if (!active) return;
-            active = false;
-        }
+            sendTranFpCommand(CMD_UPDATE_UI_READY_STATUS, 1);
+            injectFodKey(FOD_KEY_CODE, 1);
+            writeSysfs(HBM_NODE, "1");
 
-        Log.e(TAG, "exitFod from " + src);
-        writeHbm(false);
-        injectFodKey(0);
-        sendTranFpCommand(11, 0);
-        sendTranFpCommand(10, 0);
-    }
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException ignored) {}
 
-    private static void writeHbm(boolean enable) {
-        try (FileOutputStream fos = new FileOutputStream(HBM_PATH)) {
-            fos.write((enable ? "1" : "0").getBytes());
-            fos.flush();
-            Log.e(TAG, "lcm_hbm_state -> " + (enable ? "1" : "0") + " OK");
-        } catch (Throwable t) {
-            Log.e(TAG, "lcm_hbm_state write failed: " + t);
+            sendTranFpCommand(CMD_UPDATE_UI_READY, 1);
         }
     }
 
-    private static String findTouchDev() {
-        if (cachedTouchDev != null) return cachedTouchDev;
-        for (int i = 0; i < 16; i++) {
-            File nameFile = new File("/sys/class/input/event" + i + "/device/name");
-            if (!nameFile.exists()) continue;
-            try (BufferedReader br = new BufferedReader(new FileReader(nameFile))) {
-                String name = br.readLine();
-                if ("mtk-tpd".equals(name != null ? name.trim() : "")) {
-                    cachedTouchDev = "/dev/input/event" + i;
-                    Log.e(TAG, "Found touch device: " + cachedTouchDev);
-                    return cachedTouchDev;
-                }
-            } catch (Throwable ignored) {}
-        }
-        return "/dev/input/event4";
-    }
+    private static void exitFod(String source) {
+        synchronized (FOD_LOCK) {
+            if (!sFodActive) {
+                return;
+            }
+            sFodActive = false;
+            Log.e(TAG, "exitFod from " + source);
 
-    private static void injectFodKey(int value) {
-        String dev = findTouchDev();
-        try (FileOutputStream fos = new FileOutputStream(dev)) {
-            ByteBuffer buf = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
-            buf.putLong(0L);
-            buf.putLong(0L);
-            buf.putShort(EV_KEY);
-            buf.putShort(KEY_FOD_KM7K);
-            buf.putInt(value);
-            buf.putLong(0L);
-            buf.putLong(0L);
-            buf.putShort(EV_SYN);
-            buf.putShort((short) 0);
-            buf.putInt(0);
-            fos.write(buf.array());
-            fos.flush();
-            Log.e(TAG, "injectFodKey(338, " + value + ") -> OK");
-        } catch (Throwable t) {
-            Log.e(TAG, "injectFodKey failed: " + t);
+            getTimeoutHandler().removeCallbacks(sTimeoutRunnable);
+
+            writeSysfs(HBM_NODE, "0");
+            injectFodKey(FOD_KEY_CODE, 0);
+            sendTranFpCommand(CMD_UPDATE_UI_READY, 0);
+            sendTranFpCommand(CMD_UPDATE_UI_READY_STATUS, 0);
         }
     }
 
-    private static Object getTranBinder() {
-        if (cachedTranBinder != null) return cachedTranBinder;
-        try {
-            Class<?> hwBinderClass = Class.forName("android.os.HwBinder");
-            Method getService = hwBinderClass.getMethod(
-                    "getService", String.class, String.class, boolean.class);
-            cachedTranBinder = getService.invoke(null, TRAN_FP_IFACE, "default", true);
-        } catch (Throwable t) {
-            Log.e(TAG, "getService(ITranBiometricsFingerprint) failed: " + t);
-            cachedTranBinder = null;
-        }
-        return cachedTranBinder;
-    }
-
-    private static void sendTranFpCommand(int cmd, int extras) {
-        Object binder = getTranBinder();
-        if (binder == null) return;
+    private static void sendTranFpCommand(int cmdId, int param) {
+        Object request = null;
         Object reply = null;
         try {
+            Class<?> hwBinderClass = Class.forName("android.os.HwBinder");
             Class<?> hwParcelClass = Class.forName("android.os.HwParcel");
             Class<?> iHwBinderClass = Class.forName("android.os.IHwBinder");
 
-            Object req = hwParcelClass.getDeclaredConstructor().newInstance();
-            reply = hwParcelClass.getDeclaredConstructor().newInstance();
+            Method getService = hwBinderClass.getMethod("getService", String.class, String.class);
+            Object binder = getService.invoke(null, TRAN_FP_IFACE, "default");
+            if (binder == null) {
+                Log.e(TAG, "TranFP service is null");
+                return;
+            }
+
+            Constructor<?> parcelCtor = hwParcelClass.getConstructor();
+            request = parcelCtor.newInstance();
+            reply = parcelCtor.newInstance();
 
             hwParcelClass.getMethod("writeInterfaceToken", String.class)
-                    .invoke(req, TRAN_FP_IFACE);
-            hwParcelClass.getMethod("writeInt32", int.class).invoke(req, cmd);
-            hwParcelClass.getMethod("writeInt32", int.class).invoke(req, extras);
+                    .invoke(request, TRAN_FP_IFACE);
+            Method writeInt32 = hwParcelClass.getMethod("writeInt32", int.class);
+            writeInt32.invoke(request, cmdId);
+            writeInt32.invoke(request, param);
 
-            iHwBinderClass.getMethod("transact", int.class, hwParcelClass, hwParcelClass, int.class)
-                    .invoke(binder, TRAN_TX_SEND_COMMAND, req, reply, 0);
+            Method transact = iHwBinderClass.getMethod(
+                    "transact", int.class, hwParcelClass, hwParcelClass, int.class);
+            transact.invoke(binder, TRAN_FP_TX_SEND_COMMAND, request, reply, 0);
 
             hwParcelClass.getMethod("verifySuccess").invoke(reply);
-            hwParcelClass.getMethod("releaseTemporaryStorage").invoke(req);
-            Log.e(TAG, "TranFP sendCommand(" + cmd + ", " + extras + ") -> OK");
+            Log.e(TAG, "TranFP sendCommand(" + cmdId + ", " + param + ") -> OK");
         } catch (Throwable t) {
-            Log.e(TAG, "TranFP sendCommand(" + cmd + ", " + extras + ") failed: " + t);
-            cachedTranBinder = null;
+            Log.e(TAG, "TranFP sendCommand(" + cmdId + ", " + param + ") -> FAIL: " + t);
         } finally {
-            if (reply != null) {
-                try {
-                    reply.getClass().getMethod("release").invoke(reply);
-                } catch (Throwable ignored) {}
-            }
+            releaseHwParcel(request);
+            releaseHwParcel(reply);
+        }
+    }
+
+    private static void releaseHwParcel(Object parcel) {
+        if (parcel == null) return;
+        try {
+            parcel.getClass().getMethod("release").invoke(parcel);
+        } catch (Throwable ignored) {}
+    }
+
+    // Writes 24-byte aarch64 struct input_event (EV_KEY) + 24-byte EV_SYN to /dev/input/event4
+    private static void injectFodKey(int keyCode, int value) {
+        try (FileOutputStream fos = new FileOutputStream(TOUCH_DEV)) {
+            long nowMs = System.currentTimeMillis();
+            long sec = nowMs / 1000L;
+            long usec = (nowMs % 1000L) * 1000L;
+
+            ByteBuffer buf = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
+            // Event 1: EV_KEY (type=1), code=keyCode, value=value
+            buf.putLong(sec);
+            buf.putLong(usec);
+            buf.putShort((short) 1);
+            buf.putShort((short) keyCode);
+            buf.putInt(value);
+
+            // Event 2: EV_SYN (type=0), SYN_REPORT (code=0), value=0
+            buf.putLong(sec);
+            buf.putLong(usec);
+            buf.putShort((short) 0);
+            buf.putShort((short) 0);
+            buf.putInt(0);
+
+            fos.write(buf.array());
+            fos.flush();
+            Log.e(TAG, "injectFodKey(" + keyCode + ", " + value + ") -> OK");
+        } catch (Throwable t) {
+            Log.e(TAG, "injectFodKey(" + keyCode + ", " + value + ") -> FAIL: " + t);
+        }
+    }
+
+    private static void writeSysfs(String path, String value) {
+        try (FileOutputStream fos = new FileOutputStream(path)) {
+            fos.write(value.getBytes());
+            fos.flush();
+            Log.e(TAG, "lcm_hbm_state -> " + value + " OK");
+        } catch (Throwable t) {
+            Log.e(TAG, "lcm_hbm_state -> " + value + " FAIL: " + t);
         }
     }
 }
