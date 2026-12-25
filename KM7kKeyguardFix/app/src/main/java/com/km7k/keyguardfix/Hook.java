@@ -108,7 +108,7 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed to hook FingerprintSensorPropertiesInternal: " + t);
         }
 
-        // 2) Hook HidlToAidlSessionAdapter (HBM + EV_KEY 338 + TranFP, no backlight override)
+        // 2) Hook HidlToAidlSessionAdapter (arm HAL FIRST, then HBM -> FULL_HBM_SET)
         try {
             Class<?> adapterClass = XposedHelpers.findClass(
                     "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlSessionAdapter", cl);
@@ -142,7 +142,7 @@ public class Hook implements IXposedHookLoadPackage {
                 }
             });
 
-            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (HBM + KEY338 + TranFP)");
+            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (Ordered: Cmd10 -> Key338 -> HBM -> Cmd11)");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to hook HidlToAidlSessionAdapter: " + t);
         }
@@ -169,10 +169,13 @@ public class Hook implements IXposedHookLoadPackage {
         }
 
         Log.e(TAG, "enterFod from " + src);
+        // 1) Arm mUiReadyStatus ([0xd24]=1) and finger-down BEFORE HBM emits FULL_HBM_SET
+        sendTranFpCommand(10, 1);
+        injectFodKey(1);
+        // 2) Trigger Hardware HBM (emits FULL_HBM_SET while [0xd24] is already 1)
         writeHbm(true);
         try { Thread.sleep(50); } catch (InterruptedException ignored) {}
-        injectFodKey(1);
-        sendTranFpCommand(10, 1);
+        // 3) Notify UI ready
         sendTranFpCommand(11, 1);
     }
 
@@ -184,10 +187,10 @@ public class Hook implements IXposedHookLoadPackage {
         }
 
         Log.e(TAG, "exitFod from " + src);
+        writeHbm(false);
         injectFodKey(0);
         sendTranFpCommand(11, 0);
         sendTranFpCommand(10, 0);
-        writeHbm(false);
     }
 
     private static void writeHbm(boolean enable) {
@@ -221,13 +224,11 @@ public class Hook implements IXposedHookLoadPackage {
         String dev = findTouchDev();
         try (FileOutputStream fos = new FileOutputStream(dev)) {
             ByteBuffer buf = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
-            // Event 1: EV_KEY, code 338 (0x152), value (1=down, 0=up)
             buf.putLong(0L);
             buf.putLong(0L);
             buf.putShort(EV_KEY);
             buf.putShort(KEY_FOD_KM7K);
             buf.putInt(value);
-            // Event 2: EV_SYN, SYN_REPORT
             buf.putLong(0L);
             buf.putLong(0L);
             buf.putShort(EV_SYN);
