@@ -1,10 +1,13 @@
 package com.km7k.keyguardfix;
 
 import android.os.Build;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.Map;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
@@ -90,6 +93,7 @@ public class NothingAppSpoofHook implements IXposedHookLoadPackage {
 
         if (isCamera) {
             hookCameraOperationMode(lpparam.classLoader);
+            hookMissingStMobileRater(lpparam.classLoader);
         }
     }
 
@@ -129,5 +133,51 @@ public class NothingAppSpoofHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(camDevImpl, "configureStreamsChecked", opModeHook);
         } catch (Throwable ignored) {
         }
+    }
+
+    private void hookMissingStMobileRater(ClassLoader classLoader) {
+        try {
+            XposedHelpers.findAndHookMethod(System.class, "loadLibrary", String.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.hasThrowable() && param.getThrowable() instanceof UnsatisfiedLinkError) {
+                        String lib = (String) param.args[0];
+                        if (lib != null && lib.startsWith("stmobile")) {
+                            param.setResult(null);
+                        }
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            Class<?> stmClass = Class.forName(
+                    "com.nothing.camera.mode.strater.STMRaterImpl", false, classLoader);
+            for (Method m : stmClass.getDeclaredMethods()) {
+                if (Modifier.isNative(m.getModifiers())) {
+                    final Object fallback = defaultValueFor(m.getReturnType());
+                    XposedBridge.hookMethod(m, new XC_MethodReplacement() {
+                        @Override
+                        protected Object replaceHookedMethod(MethodHookParam param) {
+                            return fallback;
+                        }
+                    });
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Object defaultValueFor(Class<?> type) {
+        if (type == boolean.class) return Boolean.FALSE;
+        if (type == byte.class) return (byte) 0;
+        if (type == short.class) return (short) 0;
+        if (type == int.class) return 0;
+        if (type == long.class) return 0L;
+        if (type == float.class) return 0f;
+        if (type == double.class) return 0d;
+        if (type == char.class) return '\0';
+        return null;
     }
 }
