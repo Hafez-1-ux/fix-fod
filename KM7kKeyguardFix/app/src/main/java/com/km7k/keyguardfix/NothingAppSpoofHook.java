@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.Map;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
@@ -56,8 +57,9 @@ public class NothingAppSpoofHook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        if (!"com.nothing.camera".equals(lpparam.packageName)
-                && !"com.nothing.gallery".equals(lpparam.packageName)) {
+        boolean isCamera = "com.nothing.camera".equals(lpparam.packageName);
+        boolean isGallery = "com.nothing.gallery".equals(lpparam.packageName);
+        if (!isCamera && !isGallery) {
             return;
         }
 
@@ -83,6 +85,48 @@ public class NothingAppSpoofHook implements IXposedHookLoadPackage {
             };
             XposedHelpers.findAndHookMethod(spClass, "get", String.class, propHook);
             XposedHelpers.findAndHookMethod(spClass, "get", String.class, String.class, propHook);
+        } catch (Throwable ignored) {
+        }
+
+        if (isCamera) {
+            hookCameraOperationMode(lpparam.classLoader);
+        }
+    }
+
+    private void hookCameraOperationMode(ClassLoader classLoader) {
+        try {
+            Class<?> sessionCfg = XposedHelpers.findClass(
+                    "android.hardware.camera2.params.SessionConfiguration", classLoader);
+            XposedBridge.hookAllConstructors(sessionCfg, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
+                        int mode = (Integer) param.args[0];
+                        if (mode >= 0x8000) {
+                            param.args[0] = 0; // SESSION_REGULAR
+                        }
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            Class<?> camDevImpl = XposedHelpers.findClass(
+                    "android.hardware.camera2.impl.CameraDeviceImpl", classLoader);
+            XC_MethodHook opModeHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args != null && param.args.length >= 3 && param.args[2] instanceof Integer) {
+                        int mode = (Integer) param.args[2];
+                        if (mode >= 0x8000) {
+                            param.args[2] = 0; // SESSION_REGULAR
+                        }
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(camDevImpl, "createCustomCaptureSession", opModeHook);
+            XposedBridge.hookAllMethods(camDevImpl, "configureStreamsChecked", opModeHook);
         } catch (Throwable ignored) {
         }
     }
