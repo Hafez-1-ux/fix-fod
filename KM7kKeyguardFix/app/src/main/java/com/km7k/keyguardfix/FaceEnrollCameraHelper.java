@@ -23,11 +23,13 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-public class FaceEnrollCameraHelper {
+public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
     private static final String TAG = "KM7kFaceCam";
     private static final String ENROLL_YUV_PATH = "/data/vendor_de/0/facedata/faceIdEnroll.yuv";
     private static final int WIDTH = 640;
@@ -36,6 +38,7 @@ public class FaceEnrollCameraHelper {
     private static final Object LOCK = new Object();
     private static final Set<String> hookedCallbacks = new HashSet<>();
 
+    private static volatile boolean isHooked = false;
     private static HandlerThread cameraThread;
     private static Handler cameraHandler;
     private static CameraDevice cameraDevice;
@@ -46,7 +49,16 @@ public class FaceEnrollCameraHelper {
     private static volatile long lastWriteMs = 0;
     private static volatile int writtenFrames = 0;
 
+    @Override
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        if ("com.android.settings".equals(lpparam.packageName)) {
+            hook(lpparam.classLoader);
+        }
+    }
+
     public static void hook(ClassLoader cl) {
+        if (isHooked) return;
+        isHooked = true;
         try {
             Class<?> faceManagerClass = XposedHelpers.findClass(
                     "android.hardware.face.FaceManager", cl);
@@ -64,6 +76,7 @@ public class FaceEnrollCameraHelper {
                                 callback = arg;
                             }
                         }
+                        Log.e(TAG, "FaceManager.enroll called, previewSurface=" + previewSurface);
                         if (previewSurface == null || !previewSurface.isValid()) {
                             return;
                         }
@@ -97,7 +110,7 @@ public class FaceEnrollCameraHelper {
                 }
             });
 
-            Log.i(TAG, "FaceEnrollCameraHelper hooked in com.android.settings");
+            Log.e(TAG, "FaceEnrollCameraHelper hooked in com.android.settings");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to hook FaceEnrollCameraHelper", t);
         }
@@ -113,7 +126,7 @@ public class FaceEnrollCameraHelper {
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (param.args.length > 0 && param.args[0] instanceof Integer) {
                         int remaining = (Integer) param.args[0];
-                        Log.i(TAG, "onEnrollmentProgress remaining=" + remaining);
+                        Log.e(TAG, "onEnrollmentProgress remaining=" + remaining);
                         if (remaining == 0) {
                             stopCamera();
                         }
@@ -123,7 +136,7 @@ public class FaceEnrollCameraHelper {
             XposedBridge.hookAllMethods(cbClass, "onEnrollmentError", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    Log.i(TAG, "onEnrollmentError -> stopCamera");
+                    Log.e(TAG, "onEnrollmentError -> stopCamera");
                     stopCamera();
                 }
             });
@@ -155,7 +168,7 @@ public class FaceEnrollCameraHelper {
                     stopCameraLocked();
                     return;
                 }
-                Log.i(TAG, "Opening front cameraId=" + frontId);
+                Log.e(TAG, "Opening front cameraId=" + frontId);
 
                 imageReader = ImageReader.newInstance(WIDTH, HEIGHT, ImageFormat.YUV_420_888, 2);
                 imageReader.setOnImageAvailableListener(reader -> {
@@ -179,7 +192,7 @@ public class FaceEnrollCameraHelper {
                         }
                         lastWriteMs = now;
                         writtenFrames++;
-                        Log.i(TAG, "Wrote NV21 frame #" + writtenFrames + " (" + nv21.length + " bytes)");
+                        Log.e(TAG, "Wrote NV21 frame #" + writtenFrames + " (" + nv21.length + " bytes)");
                     } catch (Throwable t) {
                         Log.e(TAG, "Frame write error: " + t.getMessage());
                     } finally {
@@ -202,7 +215,7 @@ public class FaceEnrollCameraHelper {
 
                     @Override
                     public void onDisconnected(CameraDevice camera) {
-                        Log.w(TAG, "Camera disconnected");
+                        Log.e(TAG, "Camera disconnected");
                         stopCamera();
                     }
 
@@ -247,7 +260,7 @@ public class FaceEnrollCameraHelper {
                         captureSession = session;
                         try {
                             session.setRepeatingRequest(builder.build(), null, cameraHandler);
-                            Log.i(TAG, "Camera preview + NV21 capture started");
+                            Log.e(TAG, "Camera preview + NV21 capture started");
                         } catch (Throwable t) {
                             Log.e(TAG, "setRepeatingRequest failed", t);
                         }
