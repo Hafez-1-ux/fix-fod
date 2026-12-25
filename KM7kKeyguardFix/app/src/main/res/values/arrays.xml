@@ -3,5 +3,7 @@
     <string-array name="xposedscope">
         <item>android</item>
         <item>com.android.systemui</item>
+        <item>com.nothing.camera</item>
+        <item>com.nothing.gallery</item>
     </string-array>
 </resources>
