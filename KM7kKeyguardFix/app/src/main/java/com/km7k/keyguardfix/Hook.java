@@ -2,7 +2,10 @@ package com.km7k.keyguardfix;
 
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Parcel;
 import android.util.Log;
+import android.view.WindowManager;
 
 import java.io.FileOutputStream;
 import java.lang.reflect.Constructor;
@@ -37,23 +40,46 @@ public class Hook implements IXposedHookLoadPackage {
     private static final String TOUCH_DEV = "/dev/input/event4"; // mtk-tpd
     private static final int FOD_KEY_CODE = 195; // 0xc3 in libgf_hal.so
     private static final long FOD_TIMEOUT_MS = 1200L;
+    private static final long UNLOCK_HBM_OFF_DELAY_MS = 80L;
+    private static final long UNLOCK_RR_RESTORE_DELAY_MS = 160L;
+
+    // SurfaceFlinger mode 0 = 120Hz on KM7k, -1 = restore user/system refresh rate (60/90/120/144)
+    private static final int SF_MODE_120HZ = 0;
+    private static final int SF_MODE_AUTO = -1;
 
     private static final Object FOD_LOCK = new Object();
     private static volatile boolean sFodActive = false;
-    private static Handler sTimeoutHandler;
-    private static final Runnable sTimeoutRunnable = () -> exitFod("timeout");
+    private static volatile boolean sRrLocked = false;
+    private static Handler sWorkerHandler;
 
-    private static Handler getTimeoutHandler() {
-        if (sTimeoutHandler == null) {
+    private static final Runnable sTimeoutRunnable = () -> exitFod("timeout", false);
+    private static final Runnable sDelayedHbmOffRunnable = () -> {
+        synchronized (FOD_LOCK) {
+            if (!sFodActive) {
+                writeSysfs(HBM_NODE, "0");
+            }
+        }
+    };
+    private static final Runnable sUnlockRrRunnable = () -> {
+        synchronized (FOD_LOCK) {
+            if (!sFodActive && sRrLocked) {
+                sRrLocked = false;
+                setSfRefreshMode(SF_MODE_AUTO);
+            }
+        }
+    };
+
+    private static Handler getWorkerHandler() {
+        if (sWorkerHandler == null) {
             synchronized (FOD_LOCK) {
-                if (sTimeoutHandler == null) {
-                    HandlerThread ht = new HandlerThread("KM7kFodTimeout");
+                if (sWorkerHandler == null) {
+                    HandlerThread ht = new HandlerThread("KM7kFodWorker");
                     ht.start();
-                    sTimeoutHandler = new Handler(ht.getLooper());
+                    sWorkerHandler = new Handler(ht.getLooper());
                 }
             }
         }
-        return sTimeoutHandler;
+        return sWorkerHandler;
     }
 
     @Override
@@ -69,7 +95,7 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    // 1. Fix NothingOS 3.0 Keyguard PIN/Password crash
+    // 1. Fix NothingOS 3.0 Keyguard PIN/Password crash + remove UDFPS dim scrim
     private void hookSystemUi(ClassLoader cl) {
         try {
             Class<?> pinCtrl = XposedHelpers.findClass(
@@ -79,6 +105,40 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Hooked KeyguardPinViewController.updateEmergencyButtonPos");
         } catch (Throwable t) {
             Log.e(TAG, "Failed hooking KeyguardPinViewController: " + t);
+        }
+
+        // Prevent UDFPS overlay from applying a dark dimAmount at low brightness
+        try {
+            Class<?> overlayCls = XposedHelpers.findClassIfExists(
+                    "com.android.systemui.biometrics.UdfpsControllerOverlay", cl);
+            if (overlayCls != null) {
+                XposedBridge.hookAllMethods(overlayCls, "updateDimensions", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        clearDimAmount(param.getResult());
+                    }
+                });
+                XposedBridge.hookAllConstructors(overlayCls, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object lp = XposedHelpers.getObjectField(param.thisObject, "coreLayoutParams");
+                            clearDimAmount(lp);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                Log.e(TAG, "Hooked UdfpsControllerOverlay dimAmount");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Skip UdfpsControllerOverlay hook: " + t);
+        }
+    }
+
+    private static void clearDimAmount(Object maybeLp) {
+        if (maybeLp instanceof WindowManager.LayoutParams) {
+            WindowManager.LayoutParams lp = (WindowManager.LayoutParams) maybeLp;
+            lp.dimAmount = 0f;
+            lp.flags &= ~WindowManager.LayoutParams.FLAG_DIM_BEHIND;
         }
     }
 
@@ -100,7 +160,7 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    // 3. Fix KM7k Optical UDFPS sensor properties + Goodix HAL FOD lifecycle
+    // 3. Fix KM7k Optical UDFPS sensor properties + Goodix HAL FOD lifecycle + auto 120Hz
     private void hookFramework(ClassLoader cl) {
         // 3a. Force Sensor 0 -> TYPE_UDFPS_OPTICAL (3) with exact KM7k coordinates
         try {
@@ -145,11 +205,20 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed hooking FingerprintSensorPropertiesInternal: " + t);
         }
 
-        // 3b. Hook HidlToAidlSessionAdapter for enterFod / exitFod
+        // 3b. Hook HidlToAidlSessionAdapter for auto 120Hz + enterFod / exitFod
         try {
             Class<?> adapterClass = XposedHelpers.findClass(
                     "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlSessionAdapter",
                     cl);
+
+            XC_MethodHook lockRrHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    lock120Hz();
+                }
+            };
+            XposedBridge.hookAllMethods(adapterClass, "authenticate", lockRrHook);
+            XposedBridge.hookAllMethods(adapterClass, "enroll", lockRrHook);
 
             XposedBridge.hookAllMethods(adapterClass, "onUiReady", new XC_MethodHook() {
                 @Override
@@ -161,43 +230,43 @@ public class Hook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(adapterClass, "onPointerUp", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    exitFod("onPointerUp");
+                    exitFod("onPointerUp", false);
                 }
             });
 
             XposedBridge.hookAllMethods(adapterClass, "cancel", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (sFodActive) {
-                        exitFod("cancel");
-                    }
+                    exitFod("cancel", false);
+                    scheduleUnlock120Hz();
                 }
             });
 
-            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (onUiReady, onPointerUp, cancel)");
+            Log.e(TAG, "Hooked HidlToAidlSessionAdapter (authenticate, enroll, onUiReady, onPointerUp, cancel)");
         } catch (Throwable t) {
             Log.e(TAG, "Failed hooking HidlToAidlSessionAdapter: " + t);
         }
 
-        // 3c. Instant HBM off when authentication succeeds or stops
+        // 3c. Smooth HBM off + restore refresh rate when authentication succeeds or ends
         hookExitMethod(cl,
                 "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlCallbackConverter",
-                "onAuthenticated", "hidlAuth");
+                "onAuthenticated", "hidlAuth", true);
         hookExitMethod(cl,
                 "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlCallbackConverter",
-                "onError", "hidlError");
+                "onError", "hidlError", false);
         hookExitMethod(cl,
                 "com.android.server.biometrics.sensors.fingerprint.aidl.FingerprintAuthenticationClient",
-                "onAuthenticated", "aidlAuth");
+                "onAuthenticated", "aidlAuth", true);
         hookExitMethod(cl,
                 "com.android.server.biometrics.sensors.fingerprint.aidl.FingerprintAuthenticationClient",
-                "stopHalOperation", "aidlStop");
+                "stopHalOperation", "aidlStop", false);
         hookExitMethod(cl,
                 "com.android.server.biometrics.sensors.fingerprint.hidl.FingerprintAuthenticationClient",
-                "onAuthenticated", "hidlClientAuth");
+                "onAuthenticated", "hidlClientAuth", true);
     }
 
-    private void hookExitMethod(ClassLoader cl, String className, String methodName, String reason) {
+    private void hookExitMethod(ClassLoader cl, String className, String methodName,
+                                String reason, boolean smoothUnlock) {
         try {
             Class<?> cls = XposedHelpers.findClassIfExists(className, cl);
             if (cls == null) return;
@@ -205,8 +274,9 @@ public class Hook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (sFodActive) {
-                        exitFod(reason);
+                        exitFod(reason, smoothUnlock);
                     }
+                    scheduleUnlock120Hz();
                 }
             });
             Log.e(TAG, "Hooked " + className + "." + methodName);
@@ -215,15 +285,40 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
+    private static void lock120Hz() {
+        synchronized (FOD_LOCK) {
+            Handler h = getWorkerHandler();
+            h.removeCallbacks(sUnlockRrRunnable);
+            if (!sRrLocked) {
+                sRrLocked = true;
+                setSfRefreshMode(SF_MODE_120HZ);
+            }
+        }
+    }
+
+    private static void scheduleUnlock120Hz() {
+        Handler h = getWorkerHandler();
+        h.removeCallbacks(sUnlockRrRunnable);
+        h.postDelayed(sUnlockRrRunnable, UNLOCK_RR_RESTORE_DELAY_MS);
+    }
+
     private static void enterFod(String source) {
         synchronized (FOD_LOCK) {
+            Handler h = getWorkerHandler();
+            h.removeCallbacks(sDelayedHbmOffRunnable);
+            h.removeCallbacks(sUnlockRrRunnable);
+
+            if (!sRrLocked) {
+                sRrLocked = true;
+                setSfRefreshMode(SF_MODE_120HZ);
+            }
+
             if (sFodActive) {
                 return;
             }
             sFodActive = true;
             Log.e(TAG, "enterFod from " + source);
 
-            Handler h = getTimeoutHandler();
             h.removeCallbacks(sTimeoutRunnable);
             h.postDelayed(sTimeoutRunnable, FOD_TIMEOUT_MS);
 
@@ -239,20 +334,47 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void exitFod(String source) {
+    private static void exitFod(String source, boolean delayHbmOff) {
         synchronized (FOD_LOCK) {
             if (!sFodActive) {
                 return;
             }
             sFodActive = false;
-            Log.e(TAG, "exitFod from " + source);
+            Log.e(TAG, "exitFod from " + source + " (delayHbm=" + delayHbmOff + ")");
 
-            getTimeoutHandler().removeCallbacks(sTimeoutRunnable);
+            Handler h = getWorkerHandler();
+            h.removeCallbacks(sTimeoutRunnable);
+            h.removeCallbacks(sDelayedHbmOffRunnable);
 
-            writeSysfs(HBM_NODE, "0");
+            if (delayHbmOff) {
+                // Let SystemUI dismiss lockscreen before dropping HBM to prevent dark blink
+                h.postDelayed(sDelayedHbmOffRunnable, UNLOCK_HBM_OFF_DELAY_MS);
+            } else {
+                writeSysfs(HBM_NODE, "0");
+            }
+
             injectFodKey(FOD_KEY_CODE, 0);
             sendTranFpCommand(CMD_UPDATE_UI_READY, 0);
             sendTranFpCommand(CMD_UPDATE_UI_READY_STATUS, 0);
+        }
+    }
+
+    private static void setSfRefreshMode(int modeId) {
+        Parcel data = null;
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            Method getService = smClass.getMethod("getService", String.class);
+            IBinder sf = (IBinder) getService.invoke(null, "SurfaceFlinger");
+            if (sf == null) return;
+            data = Parcel.obtain();
+            data.writeInterfaceToken("android.ui.ISurfaceComposer");
+            data.writeInt(modeId);
+            sf.transact(1035, data, null, 0);
+            Log.e(TAG, "SurfaceFlinger mode -> " + modeId + " OK");
+        } catch (Throwable t) {
+            Log.e(TAG, "SurfaceFlinger mode -> " + modeId + " FAIL: " + t);
+        } finally {
+            if (data != null) data.recycle();
         }
     }
 
