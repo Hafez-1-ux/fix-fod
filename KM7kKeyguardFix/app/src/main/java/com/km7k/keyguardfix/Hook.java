@@ -60,8 +60,12 @@ public class Hook implements IXposedHookLoadPackage {
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("com.android.systemui".equals(lpparam.packageName)) {
             hookSystemUi(lpparam.classLoader);
+            hookAmbientDisplay(lpparam.classLoader);
         } else if ("android".equals(lpparam.packageName)) {
             hookFramework(lpparam.classLoader);
+            hookAmbientDisplay(lpparam.classLoader);
+        } else if ("com.android.settings".equals(lpparam.packageName)) {
+            hookAmbientDisplay(lpparam.classLoader);
         }
     }
 
@@ -78,9 +82,27 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    // 2. Fix KM7k Optical UDFPS sensor properties + Goodix HAL FOD lifecycle
+    // 2. Enable Always-On Display & Screen-Off UDFPS on GSI
+    private void hookAmbientDisplay(ClassLoader cl) {
+        try {
+            Class<?> adcClass = XposedHelpers.findClassIfExists(
+                    "android.hardware.display.AmbientDisplayConfiguration", cl);
+            if (adcClass == null) return;
+            XposedBridge.hookAllMethods(adcClass, "alwaysOnAvailable",
+                    XC_MethodReplacement.returnConstant(true));
+            XposedBridge.hookAllMethods(adcClass, "alwaysOnAvailableForUser",
+                    XC_MethodReplacement.returnConstant(true));
+            XposedBridge.hookAllMethods(adcClass, "screenOffUdfpsEnabled",
+                    XC_MethodReplacement.returnConstant(true));
+            Log.e(TAG, "Hooked AmbientDisplayConfiguration (AOD + ScreenOffUdfps)");
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed hooking AmbientDisplayConfiguration: " + t);
+        }
+    }
+
+    // 3. Fix KM7k Optical UDFPS sensor properties + Goodix HAL FOD lifecycle
     private void hookFramework(ClassLoader cl) {
-        // 2a. Force Sensor 0 -> TYPE_UDFPS_OPTICAL (3) with exact KM7k coordinates
+        // 3a. Force Sensor 0 -> TYPE_UDFPS_OPTICAL (3) with exact KM7k coordinates
         try {
             Class<?> propsClass = XposedHelpers.findClass(
                     "android.hardware.fingerprint.FingerprintSensorPropertiesInternal", cl);
@@ -123,7 +145,7 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed hooking FingerprintSensorPropertiesInternal: " + t);
         }
 
-        // 2b. Hook HidlToAidlSessionAdapter for enterFod / exitFod
+        // 3b. Hook HidlToAidlSessionAdapter for enterFod / exitFod
         try {
             Class<?> adapterClass = XposedHelpers.findClass(
                     "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlSessionAdapter",
@@ -157,7 +179,7 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed hooking HidlToAidlSessionAdapter: " + t);
         }
 
-        // 2c. Instant HBM off when authentication succeeds or stops (no 1.5s lingering circle)
+        // 3c. Instant HBM off when authentication succeeds or stops
         hookExitMethod(cl,
                 "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlCallbackConverter",
                 "onAuthenticated", "hidlAuth");
