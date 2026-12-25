@@ -46,6 +46,7 @@ public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
     private static ImageReader imageReader;
     private static Surface activeSurface;
     private static volatile boolean isRunning = false;
+    private static volatile long cameraStartMs = 0;
     private static volatile long lastWriteMs = 0;
     private static volatile int writtenFrames = 0;
 
@@ -96,6 +97,7 @@ public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(faceManagerClass, "cancelEnrollment", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
+                    Log.e(TAG, "cancelEnrollment -> stopCamera");
                     stopCamera();
                 }
             });
@@ -104,7 +106,8 @@ public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     String name = param.thisObject.getClass().getName();
-                    if (name.contains("FaceEnroll")) {
+                    if (name.contains("FaceEnrollEnrolling")) {
+                        Log.e(TAG, "FaceEnrollEnrolling.onStop -> stopCamera");
                         stopCamera();
                     }
                 }
@@ -153,6 +156,7 @@ public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
             stopCameraLocked();
             isRunning = true;
             activeSurface = previewSurface;
+            cameraStartMs = System.currentTimeMillis();
             lastWriteMs = 0;
             writtenFrames = 0;
 
@@ -178,21 +182,23 @@ public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
                         if (img == null || !isRunning) return;
 
                         long now = System.currentTimeMillis();
-                        if (now - lastWriteMs < 600) return;
+                        if (now - cameraStartMs < 700) return;
+                        if (now - lastWriteMs < 400) return;
 
                         File f = new File(ENROLL_YUV_PATH);
-                        if (f.exists() && f.length() > 0 && (now - lastWriteMs < 2500)) {
+                        if (f.exists() && f.length() > 0 && (now - lastWriteMs < 2000)) {
                             return;
                         }
 
-                        byte[] nv21 = yuv420ToNv21(img);
+                        boolean flip180 = (writtenFrames >= 4) && ((writtenFrames % 2) == 1);
+                        byte[] nv21 = yuv420ToNv21(img, flip180);
                         try (FileOutputStream fos = new FileOutputStream(f, false)) {
                             fos.write(nv21);
                             fos.flush();
                         }
                         lastWriteMs = now;
                         writtenFrames++;
-                        Log.e(TAG, "Wrote NV21 frame #" + writtenFrames + " (" + nv21.length + " bytes)");
+                        Log.e(TAG, "Wrote NV21 frame #" + writtenFrames + " flip180=" + flip180);
                     } catch (Throwable t) {
                         Log.e(TAG, "Frame write error: " + t.getMessage());
                     } finally {
@@ -258,6 +264,7 @@ public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
                             return;
                         }
                         captureSession = session;
+                        cameraStartMs = System.currentTimeMillis();
                         try {
                             session.setRepeatingRequest(builder.build(), null, cameraHandler);
                             Log.e(TAG, "Camera preview + NV21 capture started");
@@ -309,7 +316,7 @@ public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
         cameraHandler = null;
     }
 
-    private static byte[] yuv420ToNv21(Image image) {
+    private static byte[] yuv420ToNv21(Image image, boolean flip180) {
         int width = image.getWidth();
         int height = image.getHeight();
         byte[] nv21 = new byte[width * height * 3 / 2];
@@ -323,9 +330,11 @@ public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
         int yPixelStride = planes[0].getPixelStride();
         int pos = 0;
         for (int row = 0; row < height; row++) {
-            int rowStart = row * yRowStride;
+            int srcRow = flip180 ? (height - 1 - row) : row;
+            int rowStart = srcRow * yRowStride;
             for (int col = 0; col < width; col++) {
-                nv21[pos++] = yBuf.get(rowStart + col * yPixelStride);
+                int srcCol = flip180 ? (width - 1 - col) : col;
+                nv21[pos++] = yBuf.get(rowStart + srcCol * yPixelStride);
             }
         }
 
@@ -337,11 +346,13 @@ public class FaceEnrollCameraHelper implements IXposedHookLoadPackage {
         int vPixelStride = planes[2].getPixelStride();
 
         for (int row = 0; row < uvHeight; row++) {
-            int uRowStart = row * uRowStride;
-            int vRowStart = row * vRowStride;
+            int srcRow = flip180 ? (uvHeight - 1 - row) : row;
+            int uRowStart = srcRow * uRowStride;
+            int vRowStart = srcRow * vRowStride;
             for (int col = 0; col < uvWidth; col++) {
-                nv21[pos++] = vBuf.get(vRowStart + col * vPixelStride);
-                nv21[pos++] = uBuf.get(uRowStart + col * uPixelStride);
+                int srcCol = flip180 ? (uvWidth - 1 - col) : col;
+                nv21[pos++] = vBuf.get(vRowStart + srcCol * vPixelStride);
+                nv21[pos++] = uBuf.get(uRowStart + srcCol * uPixelStride);
             }
         }
         return nv21;
