@@ -209,9 +209,13 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    // 3. Fix KM7k Optical UDFPS sensor properties + Goodix HAL FOD lifecycle + auto 120Hz
+    // 3. Fix KM7k Optical UDFPS + Auto 120Hz + Native Face Unlock HIDL 1.0
     private void hookFramework(ClassLoader cl) {
-        // 3a. Force Sensor 0 -> TYPE_UDFPS_OPTICAL (3) with exact KM7k coordinates
+        // 3a. Register KM7k's HIDL 1.0 Face HAL (android.hardware.biometrics.face@1.0)
+        hookBiometricConfig(cl, "com.android.server.biometrics.AuthService$Injector");
+        hookBiometricConfig(cl, "com.android.server.biometrics.BiometricService$Injector");
+
+        // 3b. Force Sensor 0 -> TYPE_UDFPS_OPTICAL (3) with exact KM7k coordinates
         try {
             Class<?> propsClass = XposedHelpers.findClass(
                     "android.hardware.fingerprint.FingerprintSensorPropertiesInternal", cl);
@@ -254,7 +258,7 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed hooking FingerprintSensorPropertiesInternal: " + t);
         }
 
-        // 3b. Hook HidlToAidlSessionAdapter for auto 120Hz + enterFod / exitFod
+        // 3c. Hook HidlToAidlSessionAdapter for auto 120Hz + enterFod / exitFod
         try {
             Class<?> adapterClass = XposedHelpers.findClass(
                     "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlSessionAdapter",
@@ -296,7 +300,7 @@ public class Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Failed hooking HidlToAidlSessionAdapter: " + t);
         }
 
-        // 3c. Smooth HBM off + restore refresh rate when authentication succeeds or ends
+        // 3d. Smooth HBM off + restore refresh rate when authentication succeeds or ends
         hookExitMethod(cl,
                 "com.android.server.biometrics.sensors.fingerprint.hidl.HidlToAidlCallbackConverter",
                 "onAuthenticated", "hidlAuth", true);
@@ -312,6 +316,38 @@ public class Hook implements IXposedHookLoadPackage {
         hookExitMethod(cl,
                 "com.android.server.biometrics.sensors.fingerprint.hidl.FingerprintAuthenticationClient",
                 "onAuthenticated", "hidlClientAuth", true);
+    }
+
+    private void hookBiometricConfig(ClassLoader cl, String className) {
+        try {
+            Class<?> cls = XposedHelpers.findClassIfExists(className, cl);
+            if (cls == null) return;
+            XposedBridge.hookAllMethods(cls, "getConfiguration", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object res = param.getResult();
+                        if (!(res instanceof String[])) return;
+                        String[] orig = (String[]) res;
+                        for (String s : orig) {
+                            if (s != null && s.contains(":8:")) {
+                                return; // Face sensor already configured
+                            }
+                        }
+                        String[] updated = new String[orig.length + 1];
+                        System.arraycopy(orig, 0, updated, 0, orig.length);
+                        updated[orig.length] = "1:8:4095";
+                        param.setResult(updated);
+                        Log.e(TAG, "Injected Face HAL config 1:8:4095 in " + className);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "Error injecting Face config: " + t);
+                    }
+                }
+            });
+            Log.e(TAG, "Hooked " + className + ".getConfiguration");
+        } catch (Throwable t) {
+            Log.e(TAG, "Skip hook " + className + ": " + t);
+        }
     }
 
     private void hookExitMethod(ClassLoader cl, String className, String methodName,
