@@ -12,6 +12,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public class NothingAppSpoofHook implements IXposedHookLoadPackage {
 
     private static final Map<String, String> SPOOF_PROPS = new HashMap<>();
+    private static final ThreadLocal<Object> LAST_PREVIEW_IMAGE = new ThreadLocal<>();
 
     static {
         SPOOF_PROPS.put("ro.product.brand", "Nothing");
@@ -134,15 +135,42 @@ public class NothingAppSpoofHook implements IXposedHookLoadPackage {
 
     private void hookMissingStMobileRater(ClassLoader classLoader) {
         try {
+            Class<?> refClass = XposedHelpers.findClass(
+                    "com.nothing.common.ImageReaderReference", classLoader);
+            XposedBridge.hookAllMethods(refClass, "acquireLatestImage", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!param.hasThrowable() && param.getResult() != null) {
+                        LAST_PREVIEW_IMAGE.set(param.getResult());
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+
+        try {
             Class<?> listenerClass = XposedHelpers.findClass(
                     "com.nothing.camera.mode.NcfPhotoMode$1", classLoader);
             XposedBridge.hookAllMethods(listenerClass, "onImageAvailable", new XC_MethodHook() {
                 @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    LAST_PREVIEW_IMAGE.remove();
+                }
+
+                @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    Object img = LAST_PREVIEW_IMAGE.get();
+                    LAST_PREVIEW_IMAGE.remove();
                     Throwable t = param.getThrowable();
                     if (t instanceof UnsatisfiedLinkError
                             || t instanceof NoClassDefFoundError
                             || t instanceof ExceptionInInitializerError) {
+                        if (img != null) {
+                            try {
+                                XposedHelpers.callMethod(img, "close");
+                            } catch (Throwable ignored) {
+                            }
+                        }
                         param.setResult(null);
                     }
                 }
