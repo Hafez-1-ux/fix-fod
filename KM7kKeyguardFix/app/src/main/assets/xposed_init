@@ -1,3 +1,4 @@
 com.km7k.keyguardfix.Hook
 com.km7k.keyguardfix.FaceEnrollCameraHelper
 com.km7k.keyguardfix.NothingAppSpoofHook
+com.km7k.keyguardfix.BrightnessRangeHook
